@@ -11,6 +11,9 @@ let editingShelf = null;
 let editingGroup = null;
 let shelfData = { items: [], summary: {}, moves: [], tags: {}, forecast: [], head: null, cash: null, groups: [] };
 let shelfDataReady = false;
+let shelfRefreshId = 0;
+let saleBusy = false;
+let saleItems = new Map();
 let stockGoods = [];
 let shelfFilter = { q: '', status: '', linkedOnly: false };
 const GROUP_STATUS_LABEL = {
@@ -56,16 +59,18 @@ function syncShelfTagVariant() {
 
 /* ============================================================== загрузка */
 async function refreshShelf() {
+  const requestId = ++shelfRefreshId;
   try {
     const [data, moves, tags, forecast, head, cash] = await Promise.all([
-      get('/api/shelf'), get('/api/shelf/moves', { limit: 60 }),
+      get('/api/shelf'), get('/api/shelf/moves', { limit: 60 }).catch(() => null),
       get('/api/shelf/tags').catch(() => ({ hit: [], new: [], last: [] })),
       get('/api/shelf/forecast', { days: 7 }).catch(() => ({ days: 7, items: [] })),
       get('/api/shelf/header', { days: 7 }).catch(() => null),
       get('/api/shelf/cash').catch(() => null),
     ]);
+    if (requestId !== shelfRefreshId) return;
     shelfData = {
-      items: data.items || [], summary: data.summary || {}, moves: moves.moves || [],
+      items: data.items || [], summary: data.summary || {}, moves: moves ? (moves.moves || []) : null,
       tags: tags || {}, forecast: forecast.items || [], head: head || null,
       cash: cash || null, groups: data.groups || [],
     };
@@ -74,7 +79,9 @@ async function refreshShelf() {
     updateNavTag();
     PF.emit('shelf', shelfData);
   } catch (e) {
-    if (document.querySelector('#view-shelf.on') && !shelfDataReady) renderShelf();
+    if (requestId !== shelfRefreshId) return;
+    shelfDataReady = false;
+    if (document.querySelector('#view-shelf.on')) renderShelf();
   }
 }
 PF.refreshShelf = refreshShelf;
@@ -104,51 +111,25 @@ function shelfKpi(label, value, sub, kind) {
     + `<b class="value">${value}</b><span class="sub">${esc(sub || '')}</span></div>`;
 }
 
-function liveBadgeFor(id) {
-  const t = shelfData.tags || {};
-  if ((t.last || []).some((x) => x.id === id)) return '<span class="shelf-live last">Последний!</span>';
-  if ((t.new || []).some((x) => x.id === id)) return '<span class="shelf-live new">Новинка</span>';
-  if ((t.hit || []).some((x) => x.id === id)) return '<span class="shelf-live hit">Хит</span>';
-  return '';
-}
-
-/* Вариация на карточке: цвет и размер — то, чем один и тот же товар
-   отличается на полке. У каждой вариации своя карточка и свой ценник. */
-function variantChip(i) {
-  const label = String((i && i.variant_label) || '').trim();
-  if (!label) return '';
-  const hex = String(((i.variant || {}).color_hex) || '').trim();
-  const dot = hex ? `<i class="var-dot" style="background:${esc(hex)}"></i>` : '';
-  return `<span class="chip outline variant-chip" title="Вариация товара">${dot}${esc(label)}</span>`;
-}
 function renderShelf() {
+  const overview = $('shelf_overview');
+  $('shelf_sale_btn').disabled = saleBusy || !shelfDataReady || !shelfData.items.some((i) => num(i.qty) > 0);
+  syncSaleDraft();
   if (!shelfDataReady) {
-    $('shelf_kpis').classList.add('shelf-unavailable');
-    $('shelf_pulse_all').textContent = '—';
-    $('shelf_pulse_low').textContent = '—';
-    $('shelf_pulse_empty').textContent = '—';
-    $('shelf_pulse_needs').textContent = '—';
-    $('shelf_pulse_dead').textContent = '—';
-    $('shelf_kpis').innerHTML = [
-      shelfKpi('Штук на стеллаже', '—', 'остаток неизвестен'),
-      shelfKpi('Остаток в рублях', '—', 'оценка недоступна'),
-      shelfKpi('Продано сегодня', '—', 'данные недоступны'),
-      shelfKpi('Продано за 7 дней', '—', 'период недоступен'),
-      shelfKpi('Мёртвый сток', '—', 'данные недоступны'),
-      shelfKpi('План пополнения', '—', 'потребность неизвестна'),
-    ].join('');
-    $('shelf_grid').innerHTML = '<div class="empty compact shelf-offline-state"><span class="big">⚠</span><b>Не удалось загрузить стеллаж</b><span>Остатки, продажи и прогноз появятся после подключения PrintFlow.</span><button class="btn sm" type="button" data-shelf-retry>↻ Повторить</button></div>';
-    $('shelf_moves').innerHTML = '<div class="empty compact">История движений недоступна без подключения.</div>';
-    $('shelf_cash_mini').innerHTML = '<div class="empty compact">Данные кассы стеллажа недоступны без подключения.</div>';
-    $('shelf_cash_mini_list').innerHTML = '';
-    $('shelf_groups_list').innerHTML = '<div class="empty compact">Группы витрины недоступны без подключения.</div>';
-    const retry = document.querySelector('[data-shelf-retry]');
-    if (retry) retry.addEventListener('click', () => refreshShelf());
+    overview.textContent = '';
+    $('shelf_kpis').textContent = 'Сводка недоступна.';
+    $('shelf_grid').innerHTML = '<div class="empty compact"><b>Не удалось загрузить стеллаж</b><button class="btn" type="button" data-shelf-retry>Повторить</button></div>';
+    $('shelf_moves').textContent = 'История недоступна.';
+    $('shelf_cash_mini').textContent = 'Касса недоступна.';
+    $('shelf_cash_mini_list').textContent = '';
+    $('shelf_cash_take').disabled = true;
+    $('shelf_groups_list').textContent = 'Группы витрины недоступны.';
     return;
   }
-  $('shelf_kpis').classList.remove('shelf-unavailable');
   const s = shelfData.summary || {};
-  renderShelfPulse();
+  overview.innerHTML = `<span>Сегодня <b>${nfmt(s.sold_today)} шт.</b> · <b>${money(s.sold_today_money)}</b></span>`
+    + `<span>На стеллаже <b>${nfmt(s.qty)} шт.</b></span>`;
+
   const head = shelfData.head;
   const headHtml = head && head.text
     ? `<div class="notice" style="margin-bottom:12px"><span>✦</span><span>${esc(head.text)}${head.new_items && head.new_items.length ? ` Новинки: ${head.new_items.map((n) => '«' + esc(n) + '»').join(', ')}.` : ''}</span></div>`
@@ -182,51 +163,13 @@ function renderShelf() {
   renderShelfGroups();
 
   const items = filteredShelfItems();
-  const emptyText = (shelfData.items || []).length
-    ? 'Ничего не найдено по фильтру.'
-    : 'Нет позиций — добавьте товар на полку.';
-  const emptyCta = (shelfData.items || []).length
-    ? ''
-    : '<button class="btn sm primary" type="button" data-empty-click="shelf_add">+ Позиция</button>';
-  $('shelf_grid').innerHTML = items.length ? items.map((i) => {
-    const st = i.status || 'ok';
-    const days = i.days_left;
-    const warn = st === 'dead' ? 'bad' : st === 'low' ? 'warn' : 'ok';
-    return `<article class="shelf-card ${st}" data-shelf="${esc(i.id)}">`
-      + `<div class="shead">`
-      + (i.photo ? `<img class="sphoto" src="/api/shelf/photo.jpg?id=${esc(i.id)}&t=${esc(i.updated_at || '')}" alt="">`
-        : `<span class="sphoto ph">◻</span>`)
-      + `<div class="sinfo"><h3>${esc(i.name)}${variantChip(i)}${liveBadgeFor(i.id)}${i.group_name ? `<span class="chip outline" title="Группа витрины">▦ ${esc(i.group_name)}</span>` : ''}</h3>`
-      + `<small class="muted">${i.barcode ? `1С ✓ · ${esc(i.barcode)}` : '<span class="shelf-code-missing">1С: код не задан</span>'} · ${tagFormatLabel(i.tag_template)} · ${tagVariantLabel(i.tag_variant)}${i.tag_badge ? ' · ' + esc(i.tag_badge) : ''}${i.group_name ? ' · средний ценник группы' : ''}</small>`
-      + (i.note ? `<small class="muted">${esc(i.note)}</small>` : '') + `</div>`
-      + `<button class="icon-btn sm" type="button" data-shelf-edit="${esc(i.id)}" title="Изменить">✎</button></div>`
-      + `<div class="sbody">`
-      + `<div class="sqty ${warn}"><b>${nfmt(i.qty)}</b><span>шт</span>`
-      + `<div class="bar thin"><i style="width:${i.min_qty ? clamp(num(i.qty) / num(i.min_qty) * 50, 0, 100) : 100}%;background:var(--${warn === 'ok' ? 'ok' : warn})"></i></div></div>`
-      + `<div class="sfacts">`
-      + `<span>Цена <b>${money(i.price)}</b></span>`
-      + `<span>Себест. <b>${money(i.cost_per_unit)}</b></span>`
-      + `<span>Маржа <b class="${num(i.margin) >= 0 ? 'pos' : 'neg'}">${money(i.margin)}</b></span>`
-      + `<span>Продано 7д <b>${nfmt(i.sold_7)} шт</b></span>`
-      + (days != null ? `<span>Хватит на <b>${nfmt(days, 1)} дн.</b></span>` : `<span class="muted">продаж нет</span>`)
-      + `</div></div>`
-      + `<div class="sacts">`
-      + `<span class="chip ${warn}">${STATUS_LABEL[st] || st}</span>`
-      + `<span class="spacer"></span>`
-      + (i.plan_qty ? `<span class="plan-hint">напечатать ${nfmt(i.plan_qty)} шт</span>` : '')
-      + `<button class="btn sm ghost" type="button" data-shelf-card="${esc(i.id)}">▤ Карточка</button>`
-      + `<button class="btn sm ghost" type="button" data-shelf-tag="${esc(i.id)}">▦ Ценник</button>`
-      + `<button class="btn sm ghost" type="button" data-shelf-promo="${esc(i.id)}">◆ Промостенд</button>`
-      + (num(i.qty) > 0 && i.nom_id
-        ? `<button class="btn sm ghost" type="button" data-shelf-return="${esc(i.id)}">↩ На склад</button>`
-        : '')
-      + `<button class="btn sm" type="button" data-shelf-sell="${esc(i.id)}" title="Продать 1 штуку и уменьшить остаток">Продать −1</button>`
-      + `<button class="btn sm" type="button" data-shelf-prod="${esc(i.id)}" title="Оформить приход одной штуки">Приход +1</button>`
-      + `</div></article>`;
-  }).join('') : `<div class="empty" style="grid-column:1/-1"><span class="big">▤</span><b>${(shelfData.items || []).length ? 'Ничего не найдено' : 'На стеллаже пока пусто'}</b><span>${emptyText}</span>${emptyCta}</div>`;
+  const hasItems = shelfData.items.length > 0;
+  $('shelf_grid').innerHTML = items.length ? items.map(renderShelfItem).join('')
+    : `<div class="empty compact"><b>${hasItems ? 'Товары не найдены' : 'Стеллаж пуст'}</b>
+      <button class="btn" type="button" ${hasItems ? 'data-shelf-reset' : 'data-shelf-add'}>${hasItems ? 'Сбросить фильтры' : 'Добавить товар'}</button></div>`;
 
-  const moves = shelfData.moves || [];
-  $('shelf_moves').innerHTML = moves.length ? moves.slice(0, 40).map((m) => {
+  const moves = shelfData.moves;
+  $('shelf_moves').innerHTML = !moves ? '<div class="empty compact">Не удалось загрузить историю.</div>' : moves.length ? moves.slice(0, 40).map((m) => {
     const positive = num(m.qty) > 0;
     const undone = !!num(m.undone);
     const canUndo = !undone && !positive && (m.kind === 'sale' || m.kind === 'online');
@@ -240,7 +183,37 @@ function renderShelf() {
   }).join('') : '<div class="empty compact"><span>Движений пока нет.</span></div>';
 }
 
-function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+function renderShelfItem(item) {
+  const id = esc(item.id);
+  const name = esc(item.name);
+  const variant = item.variant_label ? ` · ${esc(item.variant_label)}` : '';
+  const code = [item.sku, item.barcode].filter(Boolean).map(esc).join(' · ');
+  const inStock = num(item.qty) > 0;
+  const status = item.status === 'low' ? '<small class="muted">Мало</small>' : '';
+  return `<article class="shelf-line" data-shelf="${id}">
+    <div class="shelf-item-main">
+      ${item.photo ? `<img loading="lazy" src="/api/shelf/photo.jpg?id=${encodeURIComponent(item.id)}&amp;t=${encodeURIComponent(item.updated_at || '')}" alt="">` : ''}
+      <div><button class="shelf-product-name" type="button" data-shelf-card="${id}">${name}${variant}</button>
+      ${code ? `<small class="muted">${code}</small>` : ''}</div>
+    </div>
+    <div class="shelf-item-qty"><b>${nfmt(item.qty)} шт.</b>${status}</div>
+    <b class="shelf-item-price">${money(item.price)}</b>
+    <button class="btn sm primary shelf-item-sell" type="button" data-shelf-sell="${id}" ${inStock ? '' : 'disabled'}
+      aria-label="Продать одну штуку: ${name}${variant}">Продать 1</button>
+    <details class="shelf-item-menu">
+     <summary aria-label="Действия с товаром: ${name}${variant}">⋯</summary>
+     <div class="shelf-item-actions">
+      <button class="btn sm" type="button" data-shelf-edit="${id}">Изменить</button>
+      <button class="btn sm" type="button" data-shelf-prod="${id}">Приход</button>
+      <button class="btn sm" type="button" data-shelf-tag="${id}">Ценник</button>
+      <button class="btn sm" type="button" data-shelf-promo="${id}">Промостенд</button>
+      ${inStock && item.nom_id ? `<button class="btn sm" type="button" data-shelf-return="${id}">На склад</button>` : ''}
+      <small class="muted">Себест. ${money(item.cost_per_unit)} · Маржа ${money(item.margin)} · Продано за 7 дней ${nfmt(item.sold_7)} шт.
+        ${item.plan_qty ? ` · Пополнить на ${nfmt(item.plan_qty)} шт.` : ''}</small>
+     </div>
+    </details>
+   </article>`;
+}
 
 /* ================================================= касса стеллажа (виджет)
    Прямо на вкладке полки: сколько продано сегодня, сколько лежит в кассе
@@ -249,7 +222,13 @@ function renderShelfCash() {
   const host = $('shelf_cash_mini');
   if (!host) return;
   const s = shelfData.summary || {};
-  const c = shelfData.cash || { shelf_income: 0, collected_total: 0, in_shop: 0, online_income: 0, collections: [] };
+  const c = shelfData.cash;
+  $('shelf_cash_take').disabled = !c;
+  if (!c) {
+    host.textContent = 'Не удалось загрузить кассу.';
+    $('shelf_cash_mini_list').textContent = '';
+    return;
+  }
   host.innerHTML = [
     shelfKpi('Продано сегодня', `${nfmt(s.sold_today)} шт`, money(s.sold_today_money)),
     shelfKpi('Лежит в кассе магазина', money(c.in_shop),
@@ -567,33 +546,20 @@ function openShelfCheck() {
 }
 
 /* ============================================================ фильтры */
-function renderShelfPulse() {
-  const host = $('shelf_pulse');
-  if (!host) return;
-  const items = shelfData.items || [];
-  const counts = {
-    all: items.length,
-    low: items.filter((i) => i.status === 'low').length,
-    empty: items.filter((i) => i.status === 'empty').length,
-    dead: items.filter((i) => i.status === 'dead').length,
-    needs: items.filter((i) =>
-      i.status === 'empty' || i.status === 'low' || i.status === 'dead' || num(i.plan_qty) > 0).length,
-  };
-  const set = (id, value) => { const el = $(id); if (el) el.textContent = String(value); };
-  set('shelf_pulse_all', counts.all);
-  set('shelf_pulse_low', counts.low);
-  set('shelf_pulse_empty', counts.empty);
-  set('shelf_pulse_needs', counts.needs);
-  set('shelf_pulse_dead', counts.dead);
-  host.querySelectorAll('[data-shelf-pulse]').forEach((button) => {
-    button.classList.toggle('on', (button.dataset.shelfPulse || '') === shelfFilter.status);
+function showShelfPage(page) {
+  const root = $('view-shelf');
+  root.querySelectorAll('[data-shelf-panel]').forEach((panel) => {
+    panel.hidden = panel.dataset.shelfPanel !== page;
   });
-  host.querySelector('[data-shelf-pulse="low"]')?.classList.toggle('warn', counts.low > 0);
-  host.querySelector('[data-shelf-pulse="empty"]')?.classList.toggle('bad', counts.empty > 0);
-  host.querySelector('[data-shelf-pulse="needs"]')?.classList.toggle('warn', counts.needs > 0);
-  host.querySelector('[data-shelf-pulse="dead"]')?.classList.toggle('bad', counts.dead > 0);
+  root.querySelectorAll('[data-shelf-page]').forEach((button) => {
+    button.setAttribute('aria-pressed', String(button.dataset.shelfPage === page));
+  });
 }
 
+function shelfSearchText(item) {
+  return [item.name, item.variant_label, item.sku, item.barcode, item.note, item.tag_badge]
+    .filter(Boolean).join(' ').toLocaleLowerCase('ru-RU');
+}
 function filteredShelfItems() {
   const all = shelfData.items || [];
   const q = shelfFilter.q.trim().toLocaleLowerCase('ru-RU');
@@ -608,8 +574,7 @@ function filteredShelfItems() {
       return false;
     }
     if (!q) return true;
-    return [i.name, i.sku, i.barcode, i.note, i.tag_badge]
-      .filter(Boolean).join(' ').toLocaleLowerCase('ru-RU').includes(q);
+    return shelfSearchText(i).includes(q);
   });
 }
 
@@ -950,29 +915,94 @@ async function saveReturnToStock() {
 
 /* ============================================================== продажи */
 function openSales() {
-  const items = (shelfData.items || []).filter((i) => num(i.qty) > 0);
+  if (saleBusy || !shelfDataReady) return;
+  const items = shelfData.items.filter((item) => num(item.qty) > 0);
   if (!items.length) return fail(new Error('На стеллаже нет товара'));
+  saleItems = new Map(items.map((item) => [String(item.id), item]));
   $('ssf_channel').value = 'shelf';
-  $('ssf_rows').innerHTML = items.map((i) => `<div class="sale-row">`
-    + `<div class="sinfo"><b>${esc(i.name)}${i.variant_label ? ' · ' + esc(i.variant_label) : ''}</b><small>на стеллаже ${nfmt(i.qty)} шт · ${money(i.price)}/шт</small></div>`
-    + `<input type="number" min="0" max="${Math.max(0, Math.round(num(i.qty)))}" step="1" value="" placeholder="0" data-sale-qty="${esc(i.id)}">`
-    + `</div>`).join('');
+  $('ssf_search').value = '';
+  $('ssf_rows').innerHTML = items.map((item) => {
+    const name = esc([item.name, item.variant_label].filter(Boolean).join(' · '));
+    return `<label class="sale-row">
+      <span class="sinfo"><b>${name}</b><small>${nfmt(item.qty)} шт. · ${money(item.price)}/шт.</small></span>
+      <input type="number" min="0" max="${Math.floor(num(item.qty))}" step="1" placeholder="0"
+       aria-label="Количество: ${name}" data-sale-qty="${esc(item.id)}">
+     </label>`;
+  }).join('');
+  filterSaleItems();
+  syncSaleDraft();
   openModal('shelf_sale_modal');
+  $('ssf_search').focus();
+}
+
+function filterSaleItems() {
+  const query = $('ssf_search').value.trim().toLocaleLowerCase('ru-RU');
+  let visible = 0;
+  for (const input of $('ssf_rows').querySelectorAll('[data-sale-qty]')) {
+    const item = saleItems.get(input.dataset.saleQty);
+    const row = input.closest('.sale-row');
+    row.hidden = !shelfSearchText(item).includes(query);
+    if (!row.hidden) visible++;
+  }
+  $('ssf_empty').hidden = visible > 0;
+}
+
+function readSaleDraft() {
+  const currentItems = new Map(shelfData.items.map((item) => [String(item.id), item]));
+  const rows = [];
+  let units = 0;
+  let amount = 0;
+  let valid = true;
+  for (const input of $('ssf_rows').querySelectorAll('[data-sale-qty]')) {
+    if (!input.validity.valid) valid = false;
+    const qty = input.valueAsNumber;
+    if (!(qty > 0)) continue;
+    const item = currentItems.get(input.dataset.saleQty);
+    if (!item || !Number.isInteger(qty) || qty > num(item.qty)) valid = false;
+    rows.push({ item_id: input.dataset.saleQty, qty });
+    units += qty;
+    amount += qty * num(item?.price);
+  }
+  return { rows, units, amount, valid };
+}
+
+function syncSaleDraft() {
+  if (!$('shelf_sale_modal').open && !saleItems.size) return;
+  const { rows, units, amount, valid } = readSaleDraft();
+  $('ssf_total').textContent = !shelfDataReady ? 'Остатки недоступны'
+    : !valid ? 'Проверь количество и остатки'
+    : units ? `${nfmt(units)} шт. · ${money(amount)}` : 'Выбери товары';
+  $('shelf_sale_save').disabled = saleBusy || !shelfDataReady || !valid || !rows.length;
+}
+
+async function recordShelfSale(path, payload, title, detail) {
+  if (saleBusy || !shelfDataReady) return;
+  saleBusy = true;
+  $('shelf_sale_btn').disabled = true;
+  syncSaleDraft();
+  try {
+    await post(path, payload);
+    if (path === '/api/shelf/sales') {
+      closeModal('shelf_sale_modal');
+      $('ssf_rows').replaceChildren();
+      saleItems.clear();
+    }
+    await refreshShelf();
+    PF.refreshFinance();
+    toast(title, detail);
+  } catch (e) {
+    fail(e);
+  } finally {
+    saleBusy = false;
+    if (document.querySelector('#view-shelf.on')) renderShelf();
+  }
 }
 
 async function saveSales() {
-  const rows = $$('[data-sale-qty]').map((el) => ({
-    item_id: el.dataset.saleQty, qty: num(el.value),
-  })).filter((r) => r.qty > 0);
-  if (!rows.length) return fail(new Error('Введите хотя бы одно количество'));
-  try {
-    const res = await post('/api/shelf/sales', { rows, channel: $('ssf_channel').value });
-    closeModal('shelf_sale_modal');
-    await refreshShelf();
-    PF.refreshFinance();
-    const n = (res.results || []).length;
-    toast('Продажи записаны', `${n} позиций`);
-  } catch (e) { fail(e); }
+  const { rows, valid } = readSaleDraft();
+  if (!valid || !rows.length) return syncSaleDraft();
+  await recordShelfSale('/api/shelf/sales', { rows, channel: $('ssf_channel').value },
+    'Продажи записаны', `${rows.length} поз.`);
 }
 
 /* ========================================================= инвентаризация */
@@ -1067,7 +1097,6 @@ function bind() {
   $('shelf_add').addEventListener('click', () => openShelf());
   const openGroup = () => openShelfGroup();
   if ($('shelf_group_add')) $('shelf_group_add').addEventListener('click', openGroup);
-  if ($('shelf_group_add2')) $('shelf_group_add2').addEventListener('click', openGroup);
   if ($('sgf_save')) $('sgf_save').addEventListener('click', saveShelfGroup);
   if ($('sgf_delete')) $('sgf_delete').addEventListener('click', deleteShelfGroup);
   if ($('sgf_align_preview')) $('sgf_align_preview').addEventListener('click', previewAlignGroup);
@@ -1079,13 +1108,9 @@ function bind() {
       if (btn) openShelfGroup(btn.dataset.shelfGroupEdit);
     });
   }
-  const shelfPulse = $('shelf_pulse');
-  if (shelfPulse) shelfPulse.addEventListener('click', (e) => {
-    const button = e.target.closest('[data-shelf-pulse]');
-    if (!button) return;
-    const select = $('shelf_filter_status');
-    if (select) select.value = button.dataset.shelfPulse || '';
-    applyShelfFilter();
+  $('view-shelf').addEventListener('click', (e) => {
+    const page = e.target.closest('[data-shelf-page]');
+    if (page) showShelfPage(page.dataset.shelfPage);
   });
   if ($('shelf_search')) {
     $('shelf_search').addEventListener('input', applyShelfFilter);
@@ -1142,6 +1167,8 @@ function bind() {
 
   $('shelf_sale_btn').addEventListener('click', openSales);
   $('shelf_sale_save').addEventListener('click', saveSales);
+  $('ssf_search').addEventListener('input', filterSaleItems);
+  $('ssf_rows').addEventListener('input', syncSaleDraft);
   $('shelf_inventory_btn').addEventListener('click', () => openInventory());
   $('shelf_inventory_save').addEventListener('click', saveInventory);
   // 15.2.2: касса стеллажа прямо на вкладке полки
@@ -1204,6 +1231,16 @@ function bind() {
     else window.print();
   });
   $('shelf_grid').addEventListener('click', (e) => {
+    if (e.target.closest('[data-shelf-retry]')) { refreshShelf(); return; }
+    if (e.target.closest('[data-shelf-add]')) { openShelf(); return; }
+    if (e.target.closest('[data-shelf-reset]')) {
+      $('shelf_search').value = '';
+      $('shelf_filter_status').value = '';
+      $('shelf_filter_linked').checked = false;
+      applyShelfFilter();
+      $('shelf_search').focus();
+      return;
+    }
     const edit = e.target.closest('[data-shelf-edit]');
     if (edit) { openShelf(edit.dataset.shelfEdit); return; }
     const tag = e.target.closest('[data-shelf-tag]');
@@ -1223,11 +1260,11 @@ function bind() {
     const sell = e.target.closest('[data-shelf-sell]');
     if (sell) {
       const item = (shelfData.items || []).find((x) => x.id === sell.dataset.shelfSell);
-      if (!item) return;
-      if (!confirmDanger(`Продать 1 шт «${item.name}»${num(item.price) ? ' за ' + money(item.price) : ' (без цены)'}?`)) return;
-      post('/api/shelf/sale', { item_id: item.id, qty: 1, channel: 'shelf', note: 'быстрое списание' })
-        .then(async () => { await refreshShelf(); PF.refreshFinance(); toast('Продано', item.name); })
-        .catch(fail);
+      if (saleBusy || !shelfDataReady || !item || num(item.qty) < 1) return;
+      if (!confirmDanger(`Продать 1 шт «${item.name}»${item.variant_label ? ' · ' + item.variant_label : ''}${num(item.price) ? ' за ' + money(item.price) : ' (без цены)'}?`)) return;
+      sell.disabled = true;
+      recordShelfSale('/api/shelf/sale', { item_id: item.id, qty: 1, channel: 'shelf', note: 'быстрое списание' },
+        'Продано', item.name);
       return;
     }
     const prod = e.target.closest('[data-shelf-prod]');

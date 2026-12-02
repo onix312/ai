@@ -12,7 +12,7 @@
    по обычному http с телефона браузер его не разрешает — это ограничение
    браузеров, а не PrintFlow. Панель на телефоне работает и без него. */
 
-const CACHE = 'printflow-shell-v130';
+const CACHE = 'printflow-shell-v131';
 /* Оболочка панели: всё, без чего интерфейс не соберётся офлайн.
    Список сверяется с index.html проверкой scripts/check.py — если в разметку
    добавили скрипт или стиль, проверка напомнит внести его сюда.
@@ -72,6 +72,7 @@ const SHELL = [
   '/assets/printer.js',
   '/assets/ams-autopilot.js',
   '/assets/shelf.js',
+  '/assets/shelf-workspace.css',
   '/assets/qr.js',
   '/assets/bridge.js',
   '/assets/workshop.js',
